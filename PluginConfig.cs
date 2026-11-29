@@ -26,6 +26,7 @@ public class PluginConfig : IPluginConfiguration {
     public bool ShowPlusMinusButtons = true;
     public bool UseModelOffsets = true;
     public bool ApplyToMinions = false;
+    public PetGroupConfig PetGroup = new();
     public bool RightClickResetValue = false;
     public bool CopyAttributeButton;
 
@@ -76,6 +77,8 @@ public class PluginConfig : IPluginConfiguration {
             c.Initialize();
 
         foreach (var g in Groups) g.Initialize();
+        PetGroup ??= new PetGroupConfig();
+        PetGroup.Assignments ??= new List<PetAssignment>();
         Version = 2;
     }
 
