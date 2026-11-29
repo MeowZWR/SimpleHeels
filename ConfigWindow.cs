@@ -100,6 +100,10 @@ public class ConfigWindow : Window {
     private CharacterConfig? selectedCharacter;
 
     private GroupConfig? selectedGroup;
+    private bool petGroupSelected;
+    private string petPickerSearch = string.Empty;
+    private List<string>? companionNameCatalog;
+    private List<string>? summonNameCatalog;
     private string selectedName = string.Empty;
     private uint selectedWorld;
     private bool useTextoolSafeAttribute = true;
@@ -179,6 +183,7 @@ public class ConfigWindow : Window {
                         newName = name;
                         newWorld = world.Value.RowId;
                         selectedGroup = null;
+                        petGroupSelected = false;
                     }
                 }
 
@@ -237,6 +242,7 @@ public class ConfigWindow : Window {
                     newName = string.Empty;
                     newWorld = 0;
                     selectedGroup = null;
+                    petGroupSelected = false;
                 }
 
                 ImGui.SameLine();
@@ -245,6 +251,22 @@ public class ConfigWindow : Window {
 
             ImGuiHelpers.ScaledDummy(10);
         }
+
+        ImGui.TextDisabled("宠物组");
+        ImGuiExt.Separator();
+        using (ImRaii.PushColor(ImGuiCol.Text, ImGuiColors.ParsedGrey, config.PetGroup.Enabled == false)) {
+            if (ImGui.Selectable("宠物与召唤物", petGroupSelected)) {
+                selectedCharacter = null;
+                selectedName = string.Empty;
+                selectedWorld = 0;
+                newName = string.Empty;
+                newWorld = 0;
+                selectedGroup = null;
+                petGroupSelected = true;
+            }
+        }
+
+        ImGuiHelpers.ScaledDummy(10);
 
         if (config.Groups.Count > 0) {
             ImGui.TextDisabled($"组分配");
@@ -261,6 +283,7 @@ public class ConfigWindow : Window {
                         newName = string.Empty;
                         newWorld = 0;
                         selectedGroup = filterConfig;
+                        petGroupSelected = false;
                         selectedGroup.Characters.RemoveAll(c => string.IsNullOrWhiteSpace(c.Name));
                     }
                 }
@@ -300,6 +323,173 @@ public class ConfigWindow : Window {
             }
 
             ImGuiHelpers.ScaledDummy(10);
+        }
+    }
+
+    private unsafe void DrawPetGroup(PetGroupConfig group) {
+        if (ImGui.Checkbox("启用宠物组", ref group.Enabled)) {
+            Plugin.RequestUpdateAll();
+        }
+
+        ImGui.SameLine();
+        ImGuiComponents.HelpMarker("匹配到的宠物和召唤物优先于角色名称分配和组分配。\n只处理已经被换成人类模型的对象。\n情感动作偏移和月海同步不会套用。");
+
+        if (!group.Enabled) {
+            ImGui.SameLine();
+            ImGui.TextColored(ImGuiColors.DalamudRed, "此配置已禁用。");
+        }
+
+        if (ImGui.Checkbox("所有已转为人类的宠物/召唤物使用装备偏移", ref group.ApplyEquipmentOffsetToAll)) {
+            Plugin.RequestUpdateAll();
+        }
+
+        ImGui.SameLine();
+        ImGuiComponents.HelpMarker("没有单独条目时，直接使用模型上的高跟鞋偏移。\n这些对象不再走名称分配和组分配。\n模型没有写偏移时，高度为 0。\n不受“使用模型指定的偏移值”开关影响。");
+
+        ImGuiExt.Separator();
+        ImGui.Text("按名称指定");
+        ImGui.SameLine();
+        ImGuiComponents.HelpMarker("最终偏移 = 基础偏移 + 装备偏移。\n飘在空中的宠物可以把基础偏移设为负数，让他们落到地面，同时保留鞋子高度。\n宠物按游戏中的名字匹配；从宠物列表选择的是原名，改过名字的宠物也会对上原名。\n召唤物按当前显示的名字匹配。");
+
+        ImGui.SetNextItemWidth(ImGuiHelpers.GlobalScale * 280);
+        if (ImGui.BeginCombo("##petPicker", "添加宠物或召唤物", ImGuiComboFlags.HeightLargest)) {
+            if (ImGui.IsWindowAppearing()) {
+                petPickerSearch = string.Empty;
+                ImGui.SetKeyboardFocusHere();
+            }
+
+            EnsurePetNameCatalog();
+            ImGui.SetNextItemWidth(ImGuiHelpers.GlobalScale * 260);
+            ImGui.InputTextWithHint("##petSearch", "搜索...", ref petPickerSearch, 64);
+            var searchWidth = ImGui.GetItemRectSize().X;
+            ImGuiExt.Separator();
+
+            if (ImGui.BeginChild("petPickerScroll", new Vector2(searchWidth, ImGuiHelpers.GlobalScale * 250))) {
+                var present = new List<(string Name, PetAssignmentKind Kind)>();
+                CollectPresentPets(present);
+                var searching = !string.IsNullOrWhiteSpace(petPickerSearch);
+                var shown = 0;
+
+                void Entry(string name, PetAssignmentKind kind, string scope) {
+                    if (!ImGui.Selectable($"{PetKindLabel(kind)}  {name}##pick_{scope}_{kind}_{name}")) return;
+                    if (group.Assignments.Any(a => a.Kind == kind && a.Name.Equals(name, StringComparison.OrdinalIgnoreCase))) {
+                        ImGui.CloseCurrentPopup();
+                        return;
+                    }
+
+                    group.Assignments.Add(new PetAssignment { Name = name, Kind = kind });
+                    Plugin.RequestUpdateAll();
+                    ImGui.CloseCurrentPopup();
+                }
+
+                int ListNames(IReadOnlyList<string> names, PetAssignmentKind kind) {
+                    var count = 0;
+                    foreach (var name in names) {
+                        if (!name.Contains(petPickerSearch, StringComparison.CurrentCultureIgnoreCase)) continue;
+                        Entry(name, kind, "sheet");
+                        if (++count >= 40) break;
+                    }
+
+                    return count;
+                }
+
+                foreach (var actor in present) {
+                    if (searching && !actor.Name.Contains(petPickerSearch, StringComparison.CurrentCultureIgnoreCase)) continue;
+                    if (shown == 0) ImGui.TextDisabled("当前");
+                    Entry(actor.Name, actor.Kind, "now");
+                    shown++;
+                }
+
+                if (!searching) {
+                    ImGui.TextDisabled("输入名称以搜索全部宠物和召唤物");
+                } else {
+                    ImGui.TextDisabled("宠物");
+                    shown += ListNames(companionNameCatalog!, PetAssignmentKind.Companion);
+                    ImGui.TextDisabled("召唤物");
+                    shown += ListNames(summonNameCatalog!, PetAssignmentKind.Summon);
+                }
+
+                if (searching && shown == 0) ImGui.TextDisabled("没有匹配的名称");
+            }
+
+            ImGui.EndChild();
+            ImGui.EndCombo();
+        }
+
+        if (group.Assignments.Count == 0) {
+            ImGui.TextDisabled("还没有单独指定的宠物或召唤物。");
+            return;
+        }
+
+        ImGuiHelpers.ScaledDummy(6);
+        if (ImGui.BeginTable("petAssignments", 4, ImGuiTableFlags.SizingStretchProp)) {
+            ImGui.TableSetupColumn("类型", ImGuiTableColumnFlags.WidthFixed, 72 * ImGuiHelpers.GlobalScale);
+            ImGui.TableSetupColumn("名称", ImGuiTableColumnFlags.WidthStretch);
+            ImGui.TableSetupColumn("基础偏移", ImGuiTableColumnFlags.WidthFixed, 240 * ImGuiHelpers.GlobalScale);
+            ImGui.TableSetupColumn("##petDelete", ImGuiTableColumnFlags.WidthFixed, 28 * ImGuiHelpers.GlobalScale);
+            ImGui.TableHeadersRow();
+
+            var removeAt = -1;
+            for (var i = 0; i < group.Assignments.Count; i++) {
+                var entry = group.Assignments[i];
+                ImGui.PushID($"pet_assignment_{i}");
+                ImGui.TableNextRow();
+                ImGui.TableNextColumn();
+                ImGui.AlignTextToFramePadding();
+                ImGui.TextUnformatted(PetKindLabel(entry.Kind));
+                ImGui.TableNextColumn();
+                ImGui.AlignTextToFramePadding();
+                ImGui.TextUnformatted(entry.Name);
+                ImGui.TableNextColumn();
+                ImGui.SetNextItemWidth(-1);
+                if (ImGuiExt.FloatEditor("##petBase", ref entry.BaseOffset, 0.001f, resetValue: 0f)) {
+                    Plugin.RequestUpdateAll();
+                }
+
+                ImGui.TableNextColumn();
+                if (ImGuiComponents.IconButton(FontAwesomeIcon.Trash)) removeAt = i;
+                if (ImGui.IsItemHovered()) ImGui.SetTooltip("移除");
+                ImGui.PopID();
+            }
+
+            ImGui.EndTable();
+            if (removeAt >= 0) {
+                group.Assignments.RemoveAt(removeAt);
+                Plugin.RequestUpdateAll();
+            }
+        }
+    }
+
+    private static string PetKindLabel(PetAssignmentKind kind) => kind == PetAssignmentKind.Companion ? "宠物" : "召唤物";
+
+    private static List<string> DistinctNames(IEnumerable<string>? names) {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var list = new List<string>();
+        if (names == null) return list;
+        foreach (var name in names) {
+            if (string.IsNullOrWhiteSpace(name) || !seen.Add(name)) continue;
+            list.Add(name);
+        }
+
+        list.Sort(StringComparer.CurrentCultureIgnoreCase);
+        return list;
+    }
+
+    private void EnsurePetNameCatalog() {
+        if (companionNameCatalog != null && summonNameCatalog != null) return;
+        companionNameCatalog = DistinctNames(PluginService.Data.GetExcelSheet<Lumina.Excel.Sheets.Companion>()?.Select(row => row.Singular.ExtractText()));
+        summonNameCatalog = DistinctNames(PluginService.Data.GetExcelSheet<BNpcName>()?.Select(row => row.Singular.ExtractText()));
+    }
+
+    private static unsafe void CollectPresentPets(List<(string Name, PetAssignmentKind Kind)> into) {
+        var seen = new HashSet<(PetAssignmentKind Kind, string Name)>();
+        foreach (var actor in PluginService.Objects) {
+            if (actor == null) continue;
+            var obj = (GameObject*)actor.Address;
+            if (!PetGroupConfig.TryGetKind(obj, out var kind)) continue;
+            var name = actor.Name.TextValue;
+            if (string.IsNullOrWhiteSpace(name) || !seen.Add((kind, name))) continue;
+            into.Add((name, kind));
         }
     }
 
@@ -445,6 +635,7 @@ public class ConfigWindow : Window {
                     newName = string.Empty;
                     newWorld = 0;
                     selectedGroup = newGroup;
+                    petGroupSelected = false;
                     config.Groups.Add(newGroup);
                 }
             }
@@ -459,6 +650,7 @@ public class ConfigWindow : Window {
                 newName = string.Empty;
                 newWorld = 0;
                 selectedGroup = null;
+                petGroupSelected = false;
             }
 
             if (ImGui.IsItemHovered()) ImGui.SetTooltip("插件选项");
@@ -498,6 +690,8 @@ public class ConfigWindow : Window {
             if (selectedCharacter != null) {
                 ShowDebugInfo();
                 DrawCharacterView(selectedCharacter);
+            } else if (petGroupSelected) {
+                DrawPetGroup(config.PetGroup);
             } else if (selectedGroup != null) {
                 if (ImGui.Checkbox($"为组启用偏移", ref selectedGroup.Enabled)) {
                     Plugin.RequestUpdateAll();
@@ -708,7 +902,7 @@ public class ConfigWindow : Window {
 
                 ImGui.Checkbox("将偏移应用于宠物", ref config.ApplyToMinions);
                 ImGui.SameLine();
-                ImGuiComponents.HelpMarker("允许将组分配的偏移应用于宠物。\n这只有在使用另一个插件（如Glamourer）将宠物转换为人类后才生效。\n情感动作偏移和月海同步不会对宠物起作用。");
+                ImGuiComponents.HelpMarker("允许将组分配的偏移应用于宠物。\n这只有在使用另一个插件（如Glamourer）将宠物转换为人类后才生效。\n情感动作偏移和月海同步不会对宠物起作用。\n宠物组匹配到的对象以宠物组为准。");
 
                 ImGui.Checkbox("同步静态宠物位置", ref config.ApplyStaticMinionPositions);
                 ImGui.SameLine();
@@ -1076,6 +1270,7 @@ public class ConfigWindow : Window {
                             selectedName = string.Empty;
                             selectedWorld = 0;
                             selectedGroup = copy;
+                            petGroupSelected = false;
                         }
                     }
                 }

@@ -54,6 +54,7 @@ public unsafe class Plugin : IDalamudPlugin {
     private bool isDisposing;
 
     private uint nextUpdateIndex;
+    private uint nextPetScanIndex;
 
     [Signature("E8 ?? ?? ?? ?? 0F 28 74 24 ?? 80 3D", DetourName = nameof(SetDrawOffsetDetour))]
     private Hook<SetDrawOffset>? setDrawOffset;
@@ -568,8 +569,8 @@ public unsafe class Plugin : IDalamudPlugin {
         _updateAll = true;
     }
 
-    private bool UpdateCompanion(uint updateIndex, GameObject* obj) {
-        if (!Config.ApplyToMinions) return false;
+    private bool UpdateCompanion(uint updateIndex, GameObject* obj, IOffsetProvider? forcedProvider = null) {
+        if (forcedProvider == null && !Config.ApplyToMinions) return false;
         
         using var performance = PerformanceMonitors.Run("UpdateCompanionObject");
         using var performance2 = PerformanceMonitors.Run("UpdateObject");
@@ -583,8 +584,12 @@ public unsafe class Plugin : IDalamudPlugin {
         }
         
         if (offsetProvider == null) {
-            if (!TryGetMinionCharacterConfig(obj, out var characterConfig)) return false;
-            if (!characterConfig.TryGetFirstMatch(obj, out offsetProvider, false)) return false;
+            if (forcedProvider != null) {
+                offsetProvider = forcedProvider;
+            } else if (!TryGetMinionCharacterConfig(obj, out var characterConfig) || !characterConfig.TryGetFirstMatch(obj, out offsetProvider, false)) {
+                ReleaseManagedOffset(updateIndex, obj);
+                return false;
+            }
         }
         
         if (!BaseOffsets.TryGetValue(updateIndex, out var offset)) {
@@ -610,13 +615,24 @@ public unsafe class Plugin : IDalamudPlugin {
         return false;
     }
 
-    private bool ObjectIsCompanionTurnedHuman(GameObject* gameObject) {
-        if (gameObject == null) return false;
-        if (gameObject->ObjectKind != ObjectKind.Companion) return false;
-        if (gameObject->DrawObject == null) return false;
-        if (gameObject->DrawObject->Object.GetObjectType() != ObjectType.CharacterBase) return false;
-        var chrBase = (CharacterBase*)gameObject->DrawObject;
-        return chrBase->GetModelType() == CharacterBase.ModelType.Human;
+    private static bool ObjectIsCompanionTurnedHuman(GameObject* gameObject) {
+        return gameObject != null && gameObject->ObjectKind == ObjectKind.Companion && PetGroupConfig.IsHumanModel(gameObject);
+    }
+
+    private void ReleaseManagedOffset(uint updateIndex, GameObject* obj) {
+        if (obj != null && ManagedIndex[updateIndex] && BaseOffsets.TryGetValue(obj->ObjectIndex, out var baseOffset))
+            setDrawOffset!.Original(obj, baseOffset.X, baseOffset.Y, baseOffset.Z);
+        ManagedIndex[updateIndex] = false;
+        BaseOffsets.Remove(updateIndex);
+        RotationOffsets[updateIndex] = 0;
+        PitchRolls[updateIndex] = PitchRoll.Zero;
+        if (updateIndex == 0) ApiProvider.UpdateLocal(Vector3.Zero, 0, PitchRoll.Zero);
+    }
+
+    private bool TryApplyPetGroup(uint updateIndex, GameObject* obj) {
+        if (!Config.Enabled || !Config.PetGroup.TryGetOffset(obj, out var petOffset)) return false;
+        UpdateCompanion(updateIndex, obj, petOffset);
+        return true;
     }
     
     
@@ -627,16 +643,13 @@ public unsafe class Plugin : IDalamudPlugin {
 
         var obj = GameObjectManager.Instance()->Objects.IndexSorted[(int)updateIndex].Value;
 
+        if (TryApplyPetGroup(updateIndex, obj)) return false;
+
         if (Config is { Enabled: true, ApplyToMinions: true } && ObjectIsCompanionTurnedHuman(obj)) 
             return UpdateCompanion(updateIndex, obj);
 
         bool ReleaseControl(bool r) {
-            if (obj != null && ManagedIndex[updateIndex] && BaseOffsets.TryGetValue(obj->ObjectIndex, out var baseOffset)) setDrawOffset!.Original(obj, baseOffset.X, baseOffset.Y, baseOffset.Z);
-            ManagedIndex[updateIndex] = false;
-            BaseOffsets.Remove(updateIndex);
-            RotationOffsets[updateIndex] = 0;
-            PitchRolls[updateIndex] = PitchRoll.Zero;
-            if (updateIndex == 0) ApiProvider.UpdateLocal(Vector3.Zero, 0, PitchRoll.Zero);
+            ReleaseManagedOffset(updateIndex, obj);
             return r;
         }
 
@@ -645,7 +658,10 @@ public unsafe class Plugin : IDalamudPlugin {
         }
 
         var character = (Character*)obj;
-        if (updateIndex < 200 && character->Transformation.Flags != 0) return true; // Ignore all changes when a transformation is active.
+        if (updateIndex < 200 && character->Transformation.Flags != 0) {
+            if (PetGroupConfig.TryGetKind(obj, out _)) return ReleaseControl(true);
+            return true;
+        }
 
         using var performance = PerformanceMonitors.Run("UpdateObject");
         using var performance2 = PerformanceMonitors.Run($"UpdateObject:{updateIndex}", Config.DetailedPerformanceLogging);
@@ -745,6 +761,17 @@ public unsafe class Plugin : IDalamudPlugin {
         return true;
     }
 
+    private void ScanNewPets() {
+        if (setDrawOffset == null || !Config.PetGroup.Enabled) return;
+        var steps = 16;
+        while (steps-- > 0) {
+            nextPetScanIndex %= (uint)Constants.ObjectLimit;
+            var updateIndex = nextPetScanIndex++;
+            if (updateIndex == 0 || ManagedIndex[updateIndex]) continue;
+            TryApplyPetGroup(updateIndex, GameObjectManager.Instance()->Objects.IndexSorted[(int)updateIndex].Value);
+        }
+    }
+
     private void OnFrameworkUpdate(IFramework framework) {
         if (!PluginService.Condition.Any()) return;
         using var frameworkPerformance = PerformanceMonitors.Run("Framework Update");
@@ -756,6 +783,8 @@ public unsafe class Plugin : IDalamudPlugin {
         }
 
         if (!Config.Enabled) return;
+
+        ScanNewPets();
 
         if (!PluginService.Condition[ConditionFlag.InCombat]) {
             var throttle = 10;
@@ -1252,21 +1281,23 @@ public unsafe class Plugin : IDalamudPlugin {
         return null;
     }
 
-    private static float? GetOffsetFromModels(Human* human) {
+    private static float? ReadEquipmentOffset(Human* human) {
         if (human == null) return null;
-        if (Config.UseModelOffsets) {
-            using var useModelOffsetsPerformance = PerformanceMonitors.Run("GetOffsetFromModels");
+        return CheckModelSlot(human, ModelSlot.Top) ?? CheckModelSlot(human, ModelSlot.Legs) ?? CheckModelSlot(human, ModelSlot.Feet);
+    }
 
-            return CheckModelSlot(human, ModelSlot.Top) ?? CheckModelSlot(human, ModelSlot.Legs) ?? CheckModelSlot(human, ModelSlot.Feet) ?? null;
-        }
-
-        return null;
+    private static float? GetOffsetFromModels(Human* human) {
+        if (human == null || !Config.UseModelOffsets) return null;
+        using var useModelOffsetsPerformance = PerformanceMonitors.Run("GetOffsetFromModels");
+        return ReadEquipmentOffset(human);
     }
 
     public static bool TryGetOffsetFromModels(Human* human, [NotNullWhen(true)] out float? offset) {
         offset = GetOffsetFromModels(human);
         return offset != null;
     }
+
+    public static float GetEquipmentOffset(Human* human) => ReadEquipmentOffset(human) ?? 0f;
 
     private delegate void SetDrawOffset(GameObject* gameObject, float x, float y, float z);
 
