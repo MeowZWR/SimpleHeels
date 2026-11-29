@@ -130,6 +130,7 @@ public unsafe class Plugin : IDalamudPlugin {
 
         Config = pluginInterface.GetPluginConfig() as PluginConfig ?? new PluginConfig();
         Config.Initialize();
+        Config.PetGroup = PetGroupConfig.Load();
 
         PluginService.PluginInterface.UiBuilder.DisableGposeUiHide = Config.ConfigInGpose;
         PluginService.PluginInterface.UiBuilder.DisableCutsceneUiHide = Config.ConfigInCutscene;
@@ -630,7 +631,7 @@ public unsafe class Plugin : IDalamudPlugin {
     }
 
     private bool TryApplyPetGroup(uint updateIndex, GameObject* obj) {
-        if (!Config.Enabled || !Config.PetGroup.TryGetOffset(obj, out var petOffset)) return false;
+        if (!Config.PetGroup.TryGetOffset(obj, out var petOffset)) return false;
         UpdateCompanion(updateIndex, obj, petOffset);
         return true;
     }
@@ -643,17 +644,21 @@ public unsafe class Plugin : IDalamudPlugin {
 
         var obj = GameObjectManager.Instance()->Objects.IndexSorted[(int)updateIndex].Value;
 
-        if (TryApplyPetGroup(updateIndex, obj)) return false;
-
-        if (Config is { Enabled: true, ApplyToMinions: true } && ObjectIsCompanionTurnedHuman(obj)) 
-            return UpdateCompanion(updateIndex, obj);
-
         bool ReleaseControl(bool r) {
             ReleaseManagedOffset(updateIndex, obj);
             return r;
         }
 
-        if (isDisposing || obj == null || !obj->IsCharacter() || Config.Enabled == false) {
+        if (isDisposing || obj == null || Config.Enabled == false) {
+            return ReleaseControl(false);
+        }
+
+        if (TryApplyPetGroup(updateIndex, obj)) return false;
+
+        if (Config.ApplyToMinions && ObjectIsCompanionTurnedHuman(obj))
+            return UpdateCompanion(updateIndex, obj);
+
+        if (!obj->IsCharacter()) {
             return ReleaseControl(false);
         }
 
@@ -1350,6 +1355,7 @@ public unsafe class Plugin : IDalamudPlugin {
     public static void SaveConfig() {
         try {
             PluginService.Log.Information("Saving Plugin Config");
+            Config.PetGroup.Save();
             PluginService.PluginInterface.SavePluginConfig(Config);
         } catch (Exception ex) {
             PluginService.ChatGui.PrintError($"Failed to save config: {ex.Message}.", "Simple Heels", 500);

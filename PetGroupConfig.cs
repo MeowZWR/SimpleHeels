@@ -1,10 +1,13 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
+using System.Text;
 using Dalamud.Game.Text.SeStringHandling;
 using FFXIVClientStructs.FFXIV.Client.Game.Object;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Scene;
 using Lumina.Extensions;
+using Newtonsoft.Json;
 using ObjectType = FFXIVClientStructs.FFXIV.Client.Graphics.Scene.ObjectType;
 using LuminaCompanion = Lumina.Excel.Sheets.Companion;
 
@@ -25,6 +28,30 @@ public class PetGroupConfig {
     public bool Enabled = true;
     public bool ApplyEquipmentOffsetToAll;
     public List<PetAssignment> Assignments = new();
+
+    private static string FilePath => Path.Join(PluginService.PluginInterface.ConfigDirectory.FullName, "PetGroup.json");
+
+    public static PetGroupConfig Load() {
+        try {
+            if (File.Exists(FilePath)) {
+                var loaded = JsonConvert.DeserializeObject<PetGroupConfig>(File.ReadAllText(FilePath, Encoding.UTF8));
+                if (loaded != null) {
+                    loaded.Assignments ??= new List<PetAssignment>();
+                    return loaded;
+                }
+            }
+        } catch (Exception ex) {
+            PluginService.Log.Warning(ex, "Failed to load PetGroup.json");
+        }
+
+        return new PetGroupConfig();
+    }
+
+    public void Save() {
+        var dir = PluginService.PluginInterface.ConfigDirectory;
+        if (!dir.Exists) dir.Create();
+        File.WriteAllText(FilePath, JsonConvert.SerializeObject(this, Formatting.Indented), new UTF8Encoding(false));
+    }
 
     public unsafe bool TryGetOffset(GameObject* obj, out IOffsetProvider? provider) {
         provider = null;
